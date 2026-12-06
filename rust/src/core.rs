@@ -254,6 +254,14 @@ pub fn run_special(plan: &Plan) -> Option<SpecialResult> {
             ))
         }
         "getF2fsMovedBlks" => Some(SpecialResult::String(nodeconv::read_dir_first(plan.nodes))),
+        "getHICpuInfo" | "getHICpuLoading" => {
+            let direct = nodeconv::read_first(plan.nodes);
+            if !direct.is_empty() {
+                Some(SpecialResult::String(direct))
+            } else {
+                Some(SpecialResult::String(read_proc_stat_cpu_loading()))
+            }
+        }
         "readOsvelteVersion" => {
             // Athena's memory releaser branches on major/minor to decide which
             // release path it can take; 1.0 is the value the stock service
@@ -269,6 +277,54 @@ pub enum SpecialResult {
     Bool(bool),
     String(String),
     Osvelte(crate::parcelables::OsvelteVersionRet),
+}
+
+fn sample_proc_stat() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|s| s.parse::<u64>().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let total: u64 = vals.iter().sum();
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    Some((total, idle))
+}
+
+fn read_proc_stat_cpu_loading() -> String {
+    use std::sync::Mutex;
+    static PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+    let Some(cur) = sample_proc_stat() else {
+        return String::new();
+    };
+    let mut guard = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = match *guard {
+        Some(p) => p,
+        None => {
+            *guard = Some(cur);
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let Some(cur2) = sample_proc_stat() else {
+                return "cur_cpuloading:0".to_string();
+            };
+            let mut g2 = PREV.lock().unwrap_or_else(|e| e.into_inner());
+            *g2 = Some(cur2);
+            let dt = cur2.0.saturating_sub(cur.0);
+            let di = cur2.1.saturating_sub(cur.1);
+            let pct = if dt > 0 { ((dt.saturating_sub(di)) * 100 / dt).min(100) } else { 0 };
+            return format!("cur_cpuloading:{}", pct);
+        }
+    };
+    *guard = Some(cur);
+    let dt = cur.0.saturating_sub(prev.0);
+    let di = cur.1.saturating_sub(prev.1);
+    let pct = if dt > 0 { ((dt.saturating_sub(di)) * 100 / dt).min(100) } else { 0 };
+    format!("cur_cpuloading:{}", pct)
 }
 
 #[cfg(test)]
