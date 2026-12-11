@@ -81,6 +81,8 @@ fn main() {
     }
     log(LOG_LEVEL_INFO, LOG_TAG, &format!("registered {}", name));
 
+    perf_service::zram_wb::spawn_writeback_thread();
+
     // SAFETY: no arguments.
     unsafe { ABinderProcess_joinThreadPool() };
 }

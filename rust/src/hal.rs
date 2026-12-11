@@ -210,6 +210,57 @@ fn dispatch(
     // fails before any node is touched.
     let args = read_args(code, in_parcel)?;
 
+    // zRAM writeback / HybridSwap direct handlers (fallback cleanly when no backing_dev)
+    match plan.method {
+        "hybridswap_zram_para_read" => {
+            let text = perf_service::zram_wb::hybridswap_zram_para_read(int_of(&args));
+            write_ok_status(out_parcel)?;
+            return write_string(out_parcel, &text);
+        }
+        "hybridswap_zram_para_write" => {
+            let (action, val) = match &args {
+                Args::IntStr(a, s) => (*a, s.as_str()),
+                _ => (0, ""),
+            };
+            let rc = perf_service::zram_wb::hybridswap_zram_para_write(action, val);
+            write_ok_status(out_parcel)?;
+            return write_i32(out_parcel, rc);
+        }
+        "readNandswapProc" => {
+            let text = perf_service::zram_wb::read_nandswap_proc(&string_of(&args));
+            write_ok_status(out_parcel)?;
+            return write_string(out_parcel, &text);
+        }
+        "writeNandswapProc" => {
+            let (name, val) = match &args {
+                Args::TwoStr(a, b) => (a.as_str(), b.as_str()),
+                _ => ("", ""),
+            };
+            let rc = perf_service::zram_wb::write_nandswap_proc(name, val);
+            write_ok_status(out_parcel)?;
+            return write_i32(out_parcel, rc);
+        }
+        "hybridswap_memcg_para_read" => {
+            let (action, memcg) = match &args {
+                Args::IntStr(a, s) => (*a, s.as_str()),
+                _ => (0, ""),
+            };
+            let text = perf_service::zram_wb::hybridswap_memcg_para_read(action, memcg);
+            write_ok_status(out_parcel)?;
+            return write_string(out_parcel, &text);
+        }
+        "hybridswap_memcg_para_write" => {
+            let (action, memcg, val) = match &args {
+                Args::IntStrStr(a, s1, s2) => (*a, s1.as_str(), s2.as_str()),
+                _ => (0, "", ""),
+            };
+            let rc = perf_service::zram_wb::hybridswap_memcg_para_write(action, memcg, val);
+            write_ok_status(out_parcel)?;
+            return write_i32(out_parcel, rc);
+        }
+        _ => {}
+    }
+
     if let Op::Special = plan.op {
         return run_special(plan, &args, out_parcel);
     }
@@ -269,8 +320,8 @@ fn write_constant(plan: &'static Plan, out: *mut AParcel) -> Result<(), BinderSt
         "writeDBacktrace" => Ok(()),
         // These return long in the AIDL; the stock service answers 0.
         "getAcmDirFlag" | "getAcmPkgFlag" => write_i64(out, 0),
-        // No OPlus "oswap" concept on this kernel; the stock service reports -1.
-        "getOswapVersion" => write_i32(out, -1),
+        // OSwap V2 when kernel CONFIG_ZRAM_WRITEBACK has an active backing_dev, else -1.
+        "getOswapVersion" => write_i32(out, perf_service::zram_wb::get_oswap_version()),
         _ => write_i32(out, 0),
     }
 }
