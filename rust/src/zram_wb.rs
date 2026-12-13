@@ -7,9 +7,9 @@
 // to the stock no-op / -1 behaviour.
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ZRAM_BACKING_DEV: &str = "/sys/block/zram0/backing_dev";
 const ZRAM_MM_STAT: &str = "/sys/block/zram0/mm_stat";
@@ -20,10 +20,23 @@ const ZRAM_WRITEBACK: &str = "/sys/block/zram0/writeback";
 const ZRAM_WB_LIMIT: &str = "/sys/block/zram0/writeback_limit";
 const ZRAM_WB_LIMIT_ENABLE: &str = "/sys/block/zram0/writeback_limit_enable";
 
+const ZRAM_HS_ENABLE: &str = "/sys/block/zram0/hybridswap_enable";
+const ZRAM_HS_CORE_ENABLE: &str = "/sys/block/zram0/hybridswap_core_enable";
+const ZRAM_HS_LOGLEVEL: &str = "/sys/block/zram0/hybridswap_loglevel";
+const ZRAM_HS_WM_RATIO: &str = "/sys/block/zram0/hybridswap_zram_wm_ratio";
+const ZRAM_HS_VMSTAT: &str = "/sys/block/zram0/hybridswap_vmstat";
+const ZRAM_HS_REPORT: &str = "/sys/block/zram0/hybridswap_report";
+
+const MEMCG_SWAPD_PARAM: &str = "/dev/memcg/memory.swapd_memcgs_param";
+const MEMCG_SWAPD_SINGLE_PARAM: &str = "/dev/memcg/memory.swapd_single_memcg_param";
+const MEMCG_FORCE_SHRINK_FILE: &str = "/dev/memcg/memory.force_shrink_file";
+
 const WRITEBACK_INTERVAL_SECS: u64 = 120;
+const DAILY_WB_RESET_SECS: u64 = 86_400;
 
 static WB_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static WB_ENABLED: AtomicBool = AtomicBool::new(true);
+static DAILY_WB_LIMIT_PAGES: AtomicU64 = AtomicU64::new(0);
 
 fn read_text(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
@@ -46,13 +59,16 @@ pub fn get_oswap_version() -> i32 {
     if is_writeback_active() { 2 } else { -1 }
 }
 
-/// Emulate hybridswap_zram_para_read(action) over standard zRAM sysfs nodes.
+/// Emulate hybridswap_zram_para_read(action) over standard & OPLUS zRAM sysfs nodes.
 pub fn hybridswap_zram_para_read(action: i32) -> String {
     let active = is_writeback_active();
+    let fallback_en = if active { "1" } else { "0" };
     match action {
-        0 | 1 => if active { "1" } else { "0" }.to_string(),
-        2 | 5 => "0".to_string(),
-        3 => "1".to_string(),
+        0 => read_text(ZRAM_HS_ENABLE).unwrap_or_else(|| fallback_en.to_string()),
+        1 => read_text(ZRAM_HS_CORE_ENABLE).unwrap_or_else(|| fallback_en.to_string()),
+        2 => read_text(ZRAM_HS_LOGLEVEL).unwrap_or_else(|| "0".to_string()),
+        3 => read_text(ZRAM_HS_WM_RATIO).unwrap_or_else(|| "37".to_string()),
+        5 => "0".to_string(),
         4 => {
             let pages = read_text(ZRAM_WB_LIMIT)
                 .and_then(|s| s.parse::<u64>().ok())
@@ -65,33 +81,54 @@ pub fn hybridswap_zram_para_read(action: i32) -> String {
                 .unwrap_or(0);
             (bytes / (1024 * 1024)).to_string()
         }
-        7 | 8 | 9 => format_zram_stats(),
+        7 | 8 => fs::read_to_string(ZRAM_HS_VMSTAT).unwrap_or_else(|_| format_zram_stats()),
+        9 => fs::read_to_string(ZRAM_HS_REPORT).unwrap_or_else(|_| format_zram_stats()),
         _ => String::new(),
     }
 }
 
-/// Emulate hybridswap_zram_para_write(action, val) over standard zRAM sysfs nodes.
+/// Emulate hybridswap_zram_para_write(action, val) over standard & OPLUS zRAM sysfs nodes.
 pub fn hybridswap_zram_para_write(action: i32, val: &str) -> i32 {
     if !is_writeback_active() {
         return -1;
     }
+    let v = val.trim();
     match action {
+        0 => {
+            WB_ENABLED.store(v != "0" && !v.eq_ignore_ascii_case("false"), Ordering::Relaxed);
+            let _ = write_text(ZRAM_HS_ENABLE, v);
+            0
+        }
+        1 => {
+            let _ = write_text(ZRAM_HS_CORE_ENABLE, v);
+            0
+        }
+        2 => {
+            let _ = write_text(ZRAM_HS_LOGLEVEL, v);
+            0
+        }
+        3 => {
+            let _ = write_text(ZRAM_HS_WM_RATIO, v);
+            0
+        }
         4 => {
-            if let Ok(bytes) = val.trim().parse::<u64>() {
+            if let Ok(bytes) = v.parse::<u64>() {
                 let pages = bytes / 4096;
                 if pages > 0 {
                     let _ = write_text(ZRAM_WB_LIMIT_ENABLE, "1");
                     if write_text(ZRAM_WB_LIMIT, &pages.to_string()) {
+                        DAILY_WB_LIMIT_PAGES.store(pages, Ordering::Relaxed);
                         return 0;
                     }
                 } else {
                     let _ = write_text(ZRAM_WB_LIMIT_ENABLE, "0");
+                    DAILY_WB_LIMIT_PAGES.store(0, Ordering::Relaxed);
                     return 0;
                 }
             }
             -1
         }
-        0 | 1 | 2 | 3 | 5 | 6 => 0,
+        5 | 6 => 0,
         _ => 0,
     }
 }
@@ -186,35 +223,75 @@ pub fn write_nandswap_proc(name: &str, val: &str) -> i32 {
     }
 }
 
-/// Emulate hybridswap_memcg_para_read(action, memcg) over zRAM stats.
+/// Emulate hybridswap_memcg_para_read(action, memcg) over OPLUS memcg & zRAM stats.
 pub fn hybridswap_memcg_para_read(action: i32, _memcg: &str) -> String {
-    if !is_writeback_active() {
-        return String::new();
-    }
     match action {
-        0 | 1 | 2 => format_zram_stats(),
+        0 => {
+            if let Some(s) = read_text(MEMCG_SWAPD_PARAM) {
+                return s;
+            }
+            if is_writeback_active() { format_zram_stats() } else { String::new() }
+        }
+        1 => {
+            if let Some(s) = read_text(MEMCG_SWAPD_SINGLE_PARAM) {
+                return s;
+            }
+            if is_writeback_active() { format_zram_stats() } else { String::new() }
+        }
+        2 => if is_writeback_active() { format_zram_stats() } else { String::new() },
         _ => "0".to_string(),
     }
 }
 
 /// Emulate hybridswap_memcg_para_write(action, memcg, val).
-pub fn hybridswap_memcg_para_write(_action: i32, _memcg: &str, _val: &str) -> i32 {
+pub fn hybridswap_memcg_para_write(action: i32, _memcg: &str, val: &str) -> i32 {
+    let v = val.trim();
+    match action {
+        0 => {
+            let _ = write_text(MEMCG_SWAPD_PARAM, v);
+        }
+        1 => {
+            let _ = write_text(MEMCG_SWAPD_SINGLE_PARAM, v);
+        }
+        2 => {
+            let _ = write_text(MEMCG_FORCE_SHRINK_FILE, v);
+        }
+        _ => {}
+    }
     if is_writeback_active() { 0 } else { -1 }
 }
 
 /// Spawn the periodic zRAM writeback worker once per process.
-/// Flushes incompressible ("huge") pages every cycle and marks/flushes cold
-/// ("idle") pages across alternating 120s cycles so hot pages stay in RAM.
+/// Flushes incompressible ("huge") pages every cycle, marks/flushes cold
+/// ("idle") pages across alternating 120s cycles, and resets the daily
+/// writeback_limit quota every 24 hours.
 pub fn spawn_writeback_thread() {
     if WB_THREAD_STARTED.swap(true, Ordering::SeqCst) {
         return;
+    }
+    if read_text(ZRAM_WB_LIMIT_ENABLE).as_deref() == Some("1")
+        && DAILY_WB_LIMIT_PAGES.load(Ordering::Relaxed) == 0
+    {
+        if let Some(pages) = read_text(ZRAM_WB_LIMIT).and_then(|s| s.parse::<u64>().ok()) {
+            if pages > 0 {
+                DAILY_WB_LIMIT_PAGES.store(pages, Ordering::Relaxed);
+            }
+        }
     }
     let _ = thread::Builder::new()
         .name("zram-wb".to_string())
         .spawn(|| {
             let mut marked_idle = false;
+            let mut last_reset = Instant::now();
             loop {
                 thread::sleep(Duration::from_secs(WRITEBACK_INTERVAL_SECS));
+                if last_reset.elapsed().as_secs() >= DAILY_WB_RESET_SECS {
+                    let limit = DAILY_WB_LIMIT_PAGES.load(Ordering::Relaxed);
+                    if limit > 0 && read_text(ZRAM_WB_LIMIT_ENABLE).as_deref() == Some("1") {
+                        let _ = write_text(ZRAM_WB_LIMIT, &limit.to_string());
+                    }
+                    last_reset = Instant::now();
+                }
                 if !WB_ENABLED.load(Ordering::Relaxed) || !is_writeback_active() {
                     marked_idle = false;
                     continue;
