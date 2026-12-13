@@ -253,7 +253,7 @@ pub fn run_special(plan: &Plan) -> Option<SpecialResult> {
                 nodeconv::read_int_scan_first(plan.nodes) != 0,
             ))
         }
-        "getF2fsMovedBlks" => Some(SpecialResult::String(nodeconv::read_dir_first(plan.nodes))),
+        "getF2fsMovedBlks" => Some(SpecialResult::String(read_f2fs_moved_blks(plan.nodes))),
         "getHICpuInfo" | "getHICpuLoading" => {
             let direct = nodeconv::read_first(plan.nodes);
             if !direct.is_empty() {
@@ -277,6 +277,29 @@ pub enum SpecialResult {
     Bool(bool),
     String(String),
     Osvelte(crate::parcelables::OsvelteVersionRet),
+}
+
+fn read_f2fs_moved_blks(dirs: &[&str]) -> String {
+    let mut total: u64 = 0;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for node in ["moved_blocks_background", "moved_blocks_foreground"] {
+                if let Ok(s) = std::fs::read_to_string(path.join(node)) {
+                    if let Ok(v) = s.trim().parse::<u64>() {
+                        total = total.saturating_add(v);
+                    }
+                }
+            }
+        }
+    }
+    total.min(i32::MAX as u64).to_string()
 }
 
 fn sample_proc_stat() -> Option<(u64, u64)> {
@@ -508,5 +531,30 @@ ShmemPmdMapped:        4 kB
     fn read_memory_by_uids_of_nothing_returns_nothing() {
         let ret = read_memory_by_uids(&[]);
         assert!(ret.arr_ms.is_empty());
+    }
+
+    #[test]
+    fn read_f2fs_moved_blks_sums_bg_and_fg() {
+        let root = std::env::temp_dir().join(format!(
+            "oplus_perf_f2fs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dm = root.join("dm-48");
+        let sda = root.join("sda9");
+        let empty = root.join("features");
+        std::fs::create_dir_all(&dm).unwrap();
+        std::fs::create_dir_all(&sda).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(dm.join("moved_blocks_background"), "120\n").unwrap();
+        std::fs::write(dm.join("moved_blocks_foreground"), "30\n").unwrap();
+        std::fs::write(sda.join("moved_blocks_background"), "5\n").unwrap();
+
+        let root_str = root.to_str().unwrap();
+        let missing_str = "/nonexistent_f2fs_dir_for_test";
+        assert_eq!(read_f2fs_moved_blks(&[missing_str, root_str]), "155");
+        assert_eq!(read_f2fs_moved_blks(&[missing_str]), "0");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
