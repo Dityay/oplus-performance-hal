@@ -82,6 +82,14 @@ fn main() {
     log(LOG_LEVEL_INFO, LOG_TAG, &format!("registered {}", name));
 
     perf_service::zram_wb::spawn_writeback_thread();
+    if let Some(enabled) = perf_service::sched_opt::init_lowend_plat_opt() {
+        log(
+            LOG_LEVEL_INFO,
+            LOG_TAG,
+            &format!("sched_assist lowend_plat_opt={}", if enabled { 1 } else { 0 }),
+        );
+    }
+    perf_service::sched_opt::spawn_lowend_plat_opt_watcher();
 
     // SAFETY: no arguments.
     unsafe { ABinderProcess_joinThreadPool() };

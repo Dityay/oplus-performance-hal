@@ -11,4 +11,5 @@ pub mod nodeconv;
 pub mod nodes;
 pub mod parcel;
 pub mod parcelables;
+pub mod sched_opt;
 pub mod zram_wb;
